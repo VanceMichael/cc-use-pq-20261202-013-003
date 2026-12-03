@@ -1,6 +1,7 @@
 import { conflict, invalid, lookup, unique, type Minute, type Window } from '../core.js';
 import type { Price } from '../billing/tariffs.js';
 import type { Profile } from '../inventory/pools.js';
+import type { FundingRequestLine, PaymentTerms } from '../billing/funding.js';
 
 export interface Request extends Window {
     id: string;
@@ -10,6 +11,11 @@ export interface Request extends Window {
     timeout: number;
     maximum: number;
     voucherId?: string;
+    funding?: FundingRequestLine[];
+}
+
+export interface TermsRevision extends PaymentTerms {
+    at: Minute;
 }
 
 export interface Offer extends Request {
@@ -21,6 +27,8 @@ export interface Offer extends Request {
     expiresAt: Minute;
     price: Price;
     reason?: string;
+    terms?: PaymentTerms;
+    termsHistory?: TermsRevision[];
 }
 
 export interface Order extends Window {
@@ -38,6 +46,20 @@ export interface Order extends Window {
     outcome?: 'finished' | 'cancelled' | 'no_show' | 'fault';
     incidentId?: string;
     invoice?: Invoice;
+    quotedTerms?: PaymentTerms;
+    acceptedTerms?: PaymentTerms;
+}
+
+export interface InvoiceFundingLine {
+    voucherId: string;
+    region: string;
+    start: Minute;
+    end: Minute;
+    unitMinutes: number;
+    hold: number;
+    voucherPaid: number;
+    walletPaid: number;
+    released: number;
 }
 
 export interface Invoice {
@@ -50,6 +72,8 @@ export interface Invoice {
     total: number;
     voucher: number;
     wallet: number;
+    funding?: InvoiceFundingLine[];
+    walletMetered?: number;
 }
 
 export function quoteById(quotes: Record<string, Offer>, id: string) {
@@ -61,7 +85,7 @@ export function orderById(orders: Record<string, Order>, id: string) {
 }
 
 export function recordQuote(quotes: Record<string, Offer>, request: Request, price: Price,
-    catalog: Pick<Offer, 'region' | 'profile' | 'supplier'>, now: Minute): Offer {
+    catalog: Pick<Offer, 'region' | 'profile' | 'supplier'>, now: Minute, terms?: PaymentTerms): Offer {
     unique(quotes, request.id, '报价');
     if (price.ceiling > request.maximum) {
         invalid('price_ceiling', '租用金额高于企业接受的上限');
@@ -73,9 +97,21 @@ export function recordQuote(quotes: Record<string, Offer>, request: Request, pri
         phase: 'offered',
         createdAt: now,
         expiresAt: Math.min(now + request.timeout, request.start),
+        terms,
+        termsHistory: terms ? [{ ...terms, at: now }] : undefined,
     };
     quotes[item.id] = item;
     return item;
+}
+
+export function amendTerms(offer: Offer, terms: PaymentTerms, now: Minute): Offer {
+    requireLive(offer, now);
+    if (!offer.terms) {
+        conflict('funding_unsupported', '旧报价只登记了单一算力券，不能改约为分段出资');
+    }
+    offer.terms = terms;
+    offer.termsHistory!.push({ ...terms, at: now });
+    return offer;
 }
 
 export function requireLive(offer: Offer, now: Minute): void {
@@ -107,10 +143,16 @@ export function sign(orders: Record<string, Order>, offer: Offer, now: Minute): 
         confirmedAt: now,
         price: offer.price,
         status: 'reserved',
+        quotedTerms: offer.termsHistory?.[0] ? stripHistory(offer.termsHistory[0]) : undefined,
+        acceptedTerms: offer.terms ? { ...offer.terms, lines: offer.terms.lines.map(line => ({ ...line })) } : undefined,
     };
     orders[order.id] = order;
     offer.phase = 'confirmed';
     return order;
+}
+
+function stripHistory(terms: TermsRevision): PaymentTerms {
+    return { version: terms.version, walletHold: terms.walletHold, lines: terms.lines.map(line => ({ ...line })) };
 }
 
 export function enter(order: Order, now: Minute): void {

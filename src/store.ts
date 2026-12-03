@@ -34,7 +34,7 @@ interface Written extends Audit {
 }
 
 interface Stored {
-    schema: 1;
+    schema: 1 | 2;
     state: State;
     writes: Written[];
 }
@@ -63,7 +63,7 @@ export function canonical(value: unknown): string {
 
 function empty(): Stored {
     return {
-        schema: 1,
+        schema: 2,
         state: {
             inventory: { pools: {}, allocations: {} },
             tariffs: {},
@@ -75,6 +75,18 @@ function empty(): Stored {
         },
         writes: [],
     };
+}
+
+function migrate(document: Stored): Stored {
+    if (document.schema === 1) {
+        for (const voucher of Object.values(document.state.ledger.vouchers)) {
+            if (voucher.startsAt === undefined) {
+                voucher.startsAt = 0;
+            }
+        }
+        document.schema = 2;
+    }
+    return document;
 }
 
 function readSnapshot(file: string): Stored {
@@ -89,11 +101,11 @@ function readSnapshot(file: string): Stored {
         throw new Error('办理快照不完整，拒绝以空账启动');
     }
     const document: Stored = JSON.parse(body);
-    if (document.schema !== 1 || !document.state || !Array.isArray(document.writes)
+    if ((document.schema !== 1 && document.schema !== 2) || !document.state || !Array.isArray(document.writes)
         || document.writes.some((item, index) => item.revision !== index + 1)) {
         throw new Error('不能读取这个版本的办理快照');
     }
-    return document;
+    return migrate(document);
 }
 
 export class Store {

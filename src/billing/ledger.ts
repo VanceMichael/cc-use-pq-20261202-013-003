@@ -1,4 +1,4 @@
-import { conflict, invalid, lookup, unique, type Minute } from '../core.js';
+import { conflict, invalid, lookup, unique, type Minute, type Window } from '../core.js';
 
 export interface Wallet {
     tenant: string;
@@ -12,11 +12,22 @@ export interface Voucher {
     id: string;
     tenant: string;
     region: string;
+    startsAt: Minute;
     expiresAt: Minute;
     amount: number;
     reserved: number;
     redeemed: number;
     revokedAt?: Minute;
+}
+
+export interface LedgerFundingLine {
+    voucherId: string;
+    start: Minute;
+    end: Minute;
+    hold: number;
+    paid?: number;
+    walletPaid?: number;
+    released?: number;
 }
 
 export interface Commitment {
@@ -31,6 +42,7 @@ export interface Commitment {
     walletPaid?: number;
     voucherPaid?: number;
     closedAt?: Minute;
+    lines?: LedgerFundingLine[];
 }
 
 interface LedgerEntry {
@@ -102,7 +114,10 @@ export function setEnabled(ledger: Ledger, tenant: string, enabled: boolean): Wa
 export function issueVoucher(ledger: Ledger, input: Omit<Voucher, 'reserved' | 'redeemed' | 'revokedAt'>, now: Minute): Voucher {
     lookup(ledger.wallets, input.tenant, '账户');
     unique(ledger.vouchers, input.id, '算力券');
-    if (input.expiresAt <= now) {
+    if (input.startsAt >= input.expiresAt) {
+        invalid('voucher_window', '算力券生效时刻须早于失效时刻');
+    }
+    if (input.startsAt <= now && input.expiresAt <= now) {
         invalid('voucher_deadline', '算力券不得从失效日期开始');
     }
     const voucher = { ...input, reserved: 0, redeemed: 0 };
@@ -116,6 +131,29 @@ export function revokeVoucher(ledger: Ledger, id: string, now: Minute): Voucher 
         conflict('voucher_revoked', '算力券已经撤销');
     }
     voucher.revokedAt = now;
+    return voucher;
+}
+
+export function voucherAvailable(voucher: Voucher, now: Minute): number {
+    return voucher.revokedAt !== undefined || now < voucher.startsAt || now >= voucher.expiresAt
+        ? 0
+        : voucher.amount - voucher.reserved - voucher.redeemed;
+}
+
+export function eligibleVoucher(
+    ledger: Ledger,
+    id: string,
+    tenant: string,
+    region: string,
+    window: Window,
+    now: Minute,
+): Voucher {
+    const voucher = lookup(ledger.vouchers, id, '算力券');
+    if (voucher.tenant !== tenant || voucher.region !== region
+        || window.start < voucher.startsAt || window.end > voucher.expiresAt
+        || now >= voucher.expiresAt || voucher.revokedAt !== undefined) {
+        conflict('voucher_ineligible', '该算力券无法承担所选地区及时段的费用');
+    }
     return voucher;
 }
 
@@ -134,11 +172,7 @@ export function affordability(
     }
     let voucherHold = 0;
     if (voucherId) {
-        const voucher = lookup(ledger.vouchers, voucherId, '算力券');
-        if (voucher.tenant !== tenant || voucher.region !== region || endsAt > voucher.expiresAt
-            || now >= voucher.expiresAt || voucher.revokedAt !== undefined) {
-            conflict('voucher_ineligible', '该算力券无法用于此次租用');
-        }
+        const voucher = eligibleVoucher(ledger, voucherId, tenant, region, { start: now, end: endsAt }, now);
         voucherHold = Math.min(ceiling, voucher.amount - voucher.reserved - voucher.redeemed);
         if (!voucherHold) {
             conflict('voucher_empty', '所选算力券暂无可用余额');
@@ -165,6 +199,37 @@ export function reserve(
     ledger.commitments[id] = item;
     movement(ledger, { key: id, tenant, kind: 'hold', amount: walletHold, timestamp: now });
     movement(ledger, { key: id, tenant, kind: 'hold', amount: voucherHold, voucher: voucherId, timestamp: now });
+    return item;
+}
+
+export function reservePlan(
+    ledger: Ledger, id: string, tenant: string,
+    lines: { voucherId: string; start: Minute; end: Minute; hold: number }[],
+    ceiling: number, now: Minute,
+): Commitment {
+    unique(ledger.commitments, id, '费用承诺');
+    const wallet = lookup(ledger.wallets, tenant, '账户');
+    if (!wallet.enabled) {
+        conflict('wallet_frozen', '账户已暂停新增资金承诺');
+    }
+    const voucherHoldTotal = lines.reduce((sum, line) => sum + line.hold, 0);
+    const walletHold = ceiling - voucherHoldTotal;
+    if (remaining(wallet) < walletHold) {
+        conflict('insufficient_credit', '支付账户的可用余额不足以预留报价上限');
+    }
+    const stored: LedgerFundingLine[] = lines.map(line => {
+        const voucher = ledger.vouchers[line.voucherId];
+        if (voucher.amount - voucher.reserved - voucher.redeemed < line.hold) {
+            conflict('voucher_empty', '算力券 ' + line.voucherId + ' 的可用余额不足以承担该时段');
+        }
+        voucher.reserved += line.hold;
+        movement(ledger, { key: id, tenant, kind: 'hold', amount: line.hold, voucher: line.voucherId, timestamp: now });
+        return { ...line };
+    });
+    wallet.held += walletHold;
+    movement(ledger, { key: id, tenant, kind: 'hold', amount: walletHold, timestamp: now });
+    const item: Commitment = { id, tenant, walletHold, voucherHold: voucherHoldTotal, ceiling, state: 'held', lines: stored };
+    ledger.commitments[id] = item;
     return item;
 }
 
@@ -195,6 +260,71 @@ export function reconcile(ledger: Ledger, id: string, receipt: string, total: nu
     movement(ledger, { key: id, tenant, kind: 'release', amount: item.walletHold - walletPaid, timestamp: now });
     movement(ledger, { key: id, tenant, kind: 'charge', amount: voucherPaid, voucher: voucherId, timestamp: now });
     movement(ledger, { key: id, tenant, kind: 'release', amount: item.voucherHold - voucherPaid, voucher: voucherId, timestamp: now });
+    return item;
+}
+
+export interface PlanChargeLine {
+    voucherId: string;
+    start: Minute;
+    end: Minute;
+    amount: number;
+}
+
+export function reconcilePlan(
+    ledger: Ledger,
+    id: string,
+    receipt: string,
+    total: number,
+    lineCharges: PlanChargeLine[],
+    walletOnly: number,
+    now: Minute,
+): Commitment {
+    const item = lookup(ledger.commitments, id, '费用承诺');
+    if (!item.lines) {
+        conflict('invalid_charge', '该费用承诺按单一算力券合同办理，不能使用分段结算');
+    }
+    if (item.state !== 'held' || total < 0 || total > item.ceiling) {
+        conflict('invalid_charge', '该费用已结清，或本次金额超出所承诺的范围');
+    }
+    unique(ledger.receipts, receipt, '结算回执');
+    const wallet = ledger.wallets[item.tenant];
+    const chargeByVoucher = new Map<string, number>();
+    for (const charge of lineCharges) {
+        chargeByVoucher.set(charge.voucherId, (chargeByVoucher.get(charge.voucherId) ?? 0) + charge.amount);
+    }
+    let voucherPaidTotal = 0;
+    let walletPaidTotal = walletOnly;
+    for (const line of item.lines) {
+        const asked = chargeByVoucher.get(line.voucherId) ?? 0;
+        const paid = Math.min(line.hold, asked);
+        const walletPaid = asked - paid;
+        const released = line.hold - paid;
+        const voucher = ledger.vouchers[line.voucherId];
+        voucher.reserved -= line.hold;
+        voucher.redeemed += paid;
+        line.paid = paid;
+        line.walletPaid = walletPaid;
+        line.released = released;
+        voucherPaidTotal += paid;
+        walletPaidTotal += walletPaid;
+        // 券流水只登记券本身的扣款与释放；账户补差不挂券，统一进入账户流水。
+        movement(ledger, { key: id, tenant: item.tenant, kind: 'charge', amount: paid, voucher: line.voucherId, timestamp: now });
+        movement(ledger, { key: id, tenant: item.tenant, kind: 'release', amount: released, voucher: line.voucherId, timestamp: now });
+    }
+    if (voucherPaidTotal + walletPaidTotal !== total) {
+        conflict('invalid_charge', '分段结算金额与回单总额不一致');
+    }
+    const walletHold = item.walletHold;
+    wallet.held -= walletHold;
+    wallet.spent += walletPaidTotal;
+    movement(ledger, { key: id, tenant: item.tenant, kind: 'charge', amount: walletPaidTotal, timestamp: now });
+    movement(ledger, { key: id, tenant: item.tenant, kind: 'release', amount: Math.max(0, walletHold - walletPaidTotal), timestamp: now });
+    item.state = 'closed';
+    item.receipt = receipt;
+    item.closedAt = now;
+    item.voucherPaid = voucherPaidTotal;
+    item.walletPaid = walletPaidTotal;
+    ledger.receipts[receipt] = id;
     return item;
 }
 
@@ -231,7 +361,7 @@ export function statement(ledger: Ledger, tenant: string, now: Minute, after: nu
         }
         return {
             ...item,
-            available: item.revokedAt !== undefined || now >= item.expiresAt ? 0 : item.amount - item.reserved - item.redeemed,
+            available: voucherAvailable(item, now),
         };
     });
     const page = entries.slice(after, after + limit);

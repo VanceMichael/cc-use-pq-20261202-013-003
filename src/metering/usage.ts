@@ -15,12 +15,14 @@ export interface Meter {
     units: number;
     startedAt: Minute;
     readings: Reading[];
+    fundingBoundaries: Minute[];
     stoppedAt?: Minute;
     sealedAt?: Minute;
 }
 
-export function start(orderId: string, supplier: string, units: number, at: Minute): Meter {
-    return { orderId, supplier, units, startedAt: at, readings: [] };
+export function start(orderId: string, supplier: string, units: number, at: Minute,
+    fundingBoundaries: Minute[] = []): Meter {
+    return { orderId, supplier, units, startedAt: at, readings: [], fundingBoundaries: [...fundingBoundaries] };
 }
 
 export function stop(meter: Meter, at: Minute): void {
@@ -47,6 +49,9 @@ export function receive(meter: Meter, reading: ReadingInput, end: Minute, now: M
     }
     if (reading.unitMinutes > moneyProduct(duration(reading), meter.units)) {
         invalid('usage_limit', '实报用量超过同一时段订购资源的最大使用量');
+    }
+    if (meter.fundingBoundaries.some(boundary => reading.start < boundary && boundary < reading.end)) {
+        invalid('usage_crosses_funding_boundary', '回执跨越出资时段边界，不能猜测两侧用量，请按边界拆分后分别补送');
     }
     if (meter.readings.some(item => intersects(item, reading))) {
         conflict('overlap', '有重叠的计量，须重报互不重叠的时段');

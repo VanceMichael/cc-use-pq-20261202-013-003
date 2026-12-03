@@ -17,11 +17,18 @@ export function orderEvents(state: State, actor: Actor, id: string) {
         { at: quote.createdAt, event: 'quote_issued', pool: quote.poolId, rate: quote.price.tariffId },
     ];
     const entries: Record<string, unknown>[] = [...events];
+    for (const revision of quote.termsHistory ?? []) {
+        if (revision.version > 1) {
+            entries.push({ at: revision.at, event: 'funding_amended', version: revision.version,
+                walletHold: revision.walletHold, lines: revision.lines });
+        }
+    }
     if (quote.phase === 'voided' || quote.phase === 'expired') {
         entries.push({ at: state.inventory.allocations[id].closedAt, event: 'quote_closed', reason: quote.reason });
     }
     if (order) {
-        entries.push({ at: order.confirmedAt, event: 'accepted', ceiling: order.price.ceiling });
+        entries.push({ at: order.confirmedAt, event: 'accepted', ceiling: order.price.ceiling,
+            quotedTerms: order.quotedTerms ?? null, acceptedTerms: order.acceptedTerms ?? null });
         if (order.effectiveStart !== undefined) {
             entries.push({ at: order.effectiveStart, event: 'service_started' });
         }

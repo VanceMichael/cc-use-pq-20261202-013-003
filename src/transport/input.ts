@@ -109,7 +109,20 @@ export function quote(data: ObjectInput, tenant: string) {
         timeout: count(data.timeout, '短时占位分钟数', 1, 90),
         maximum: count(data.maximum, '费用上限', 1, 1_000_000_000_000),
         voucherId: optionalId(data.voucherId, '算力券'),
+        funding: data.funding === undefined ? undefined : list(data.funding, '分段出资', 8, item => ({
+            voucherId: identifier(item.voucherId, '算力券'),
+            start: time(item.start, '出资开始'),
+            end: time(item.end, '出资结束'),
+        })),
     };
+}
+
+export function fundingPlan(data: ObjectInput) {
+    return list(data.funding, '分段出资', 8, item => ({
+        voucherId: identifier(item.voucherId, '算力券'),
+        start: time(item.start, '出资开始'),
+        end: time(item.end, '出资结束'),
+    }));
 }
 
 export function tariff(data: ObjectInput, poolId: string) {

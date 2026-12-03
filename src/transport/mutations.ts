@@ -162,6 +162,7 @@ export const mutations: Route[] = [
                 id: input.identifier(data.id, '算力券'),
                 tenant: input.identifier(data.tenant, '企业'),
                 region: input.identifier(data.region, '地区'),
+                startsAt: data.startsAt === undefined ? now : input.time(data.startsAt, '生效时刻'),
                 expiresAt: input.time(data.expiresAt, '到期时刻'),
                 amount: input.count(data.amount, '额度', 1, 1_000_000_000),
             }, now);
@@ -193,6 +194,12 @@ export const mutations: Route[] = [
         path: /^\/quotes\/([^/]+)\/confirm$/,
         action: 'confirm_quote',
         execute: context => workflow.confirm(context.state, quoted(context), context.now),
+    },
+    {
+        path: /^\/quotes\/([^/]+)\/funding$/,
+        action: 'amend_funding',
+        execute: context => workflow.amendFunding(context.state, quoted(context),
+            input.fundingPlan(context.data), context.now),
     },
     {
         path: /^\/orders\/([^/]+)\/activate$/,

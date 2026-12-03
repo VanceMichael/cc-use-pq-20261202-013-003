@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appendFileSync, writeFileSync, readFileSync } from 'node:fs';
-import { Store } from '../src/store.js';
+import { Store, digest } from '../src/store.js';
 import { book, connect, dispatcher, finance, request, seed, supplier, tenant } from './support.js';
 
 test('重启能重放原结果和读取预约，忽略未提交临时文件', async t => {
@@ -64,6 +64,28 @@ test('余额退款不能侵占原承诺，冻结钱包只影响新报价和待�
     const more = await h.get('/wallets/studio?after=2',tenant);
     assert.deepEqual(more.entries.map((e: {kind:string}) => e.kind), ['withdraw','charge','release']);
     assert.equal(more.next,null);
+});
+
+test('旧版快照里的单一算力券迁移后仍按原合同办理', async t => {
+    const h = await connect(t);
+    await seed(h);
+    await h.send('/vouchers', finance, { id: 'grant', tenant: tenant.id, region: 'east',
+        expiresAt: '2026-12-10T15:00:00Z', amount: 30 });
+    await h.close();
+    // 改写回 schema 1 并去掉新字段，模拟旧版本写出的快照。
+    const raw = JSON.parse(readFileSync(h.file, 'utf8').split('\n').slice(1).join('\n'));
+    raw.schema = 1;
+    delete raw.state.ledger.vouchers.grant.startsAt;
+    const body = JSON.stringify(raw);
+    writeFileSync(h.file, digest(body) + '\n' + body);
+    const restored = await connect(t, h.file, '09:05');
+    const account = await restored.get('/wallets/studio', tenant);
+    assert.equal(account.vouchers[0].startsAt, 0);
+    await restored.send('/quotes', tenant, { ...request(), voucherId: 'grant' });
+    const accepted = await restored.send('/quotes/order/confirm', tenant, {});
+    assert.equal(accepted.result.commitment.lines, undefined);
+    assert.equal(accepted.result.commitment.voucherHold, 30);
+    assert.deepEqual(restored.errors, []);
 });
 
 test('输入与角色失败不提交事务或破坏快照', async t => {

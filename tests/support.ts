@@ -9,8 +9,10 @@ import { createDesk } from '../src/transport/server.js';
 import { minute, type Actor } from '../src/core.js';
 
 export const at = (clock: string) => '2026-12-10T' + clock + ':00Z';
+export const nextAt = (clock: string) => '2026-12-11T' + clock + ':00Z';
 export const stamp = (clock: string) => minute(new Date(at(clock)));
 export const window = (start: string, end: string) => ({ start: at(start), end: at(end) });
+export const crossWindow = (start: string, end: string) => ({ start: at(start), end: nextAt(end) });
 export const queryWindow = (start: string, end: string) => '?start=' + at(start) + '&end=' + at(end);
 export const finance: Actor = { role: 'finance', id: 'billing' };
 export const dispatcher: Actor = { role: 'dispatcher', id: 'desk' };
@@ -62,7 +64,9 @@ export async function connect(t: TestContext, file?: string, start = '09:00') {
     }
     return {
         file, close, errors, origin,
-        time(value: string) { clock = stamp(value); },
+        time(value: string) {
+            clock = value.includes('T') ? minute(new Date(value)) : stamp(value);
+        },
         post(path: string, who: Actor, data: unknown, key?: string) { return request('POST', path, who, data, key); },
         async send(path: string, who: Actor, data: unknown, key?: string) {
             const reply = await request('POST', path, who, data, key);
@@ -100,4 +104,8 @@ export async function book(desk: Desk, body: ReturnType<typeof request> & { vouc
 
 export function reading(receipt: string, start: string, end: string, unitMinutes: number) {
     return { receipt, unitMinutes, ...window(start, end) };
+}
+
+export function fundingLine(voucherId: string, start: string, end: string) {
+    return { voucherId, ...window(start, end) };
 }

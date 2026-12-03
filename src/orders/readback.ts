@@ -1,7 +1,8 @@
-import { absent, allow, owns, type Actor, type Minute } from '../core.js';
+import { absent, allow, owns, Problem, type Actor, type Minute } from '../core.js';
 import { getAllocation, getPool } from '../inventory/pools.js';
 import { quoteById, orderById, viewOffer, type Order } from './contracts.js';
 import { summary } from '../metering/usage.js';
+import { reevaluate } from '../billing/funding.js';
 import type { State } from '../store.js';
 
 function access(actor: Actor, tenant: string, supplier: string): void {
@@ -14,10 +15,35 @@ function access(actor: Actor, tenant: string, supplier: string): void {
     }
 }
 
+function liveFunding(state: State, offer: ReturnType<typeof quoteById>, now: Minute) {
+    if (!offer.terms || offer.phase !== 'offered') {
+        return undefined;
+    }
+    const context = {
+        start: offer.start, end: offer.end, tenant: offer.tenant,
+        region: offer.region, units: offer.units,
+    };
+    try {
+        const result = reevaluate(state.ledger, context, offer.price, offer.terms, now);
+        const wallet = state.ledger.wallets[offer.tenant];
+        const available = wallet.credited - wallet.held - wallet.spent;
+        return {
+            ...result,
+            affirmable: !result.changed && available >= result.terms.walletHold && wallet.enabled,
+            walletAvailable: available,
+        };
+    } catch (error) {
+        if (error instanceof Problem) {
+            return { blocked: error.code, message: error.message };
+        }
+        throw error;
+    }
+}
+
 export function quoteView(state: State, id: string, actor: Actor, now: Minute) {
     const offer = quoteById(state.quotes, id);
     access(actor, offer.tenant, offer.supplier);
-    return viewOffer(offer, now);
+    return { ...viewOffer(offer, now), liveFunding: liveFunding(state, offer, now) };
 }
 
 export function orderView(state: State, id: string, actor: Actor) {
